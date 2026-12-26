@@ -6,11 +6,16 @@ import { supabase } from '@/integrations/supabase/client';
 import { clearCachedState } from '@/hooks/useCachedState';
 import { clearSavedLogin } from '@/lib/cookieStorage';
 
+// When an email link has expired or Google sign-in fails, Supabase sends the person to the home page
+// with the reason in the address. Show it on the sign-in page instead of losing it.
+if (/[#&?]error(_code)?=/.test(window.location.hash + window.location.search) && window.location.pathname === '/') {
+  window.history.replaceState(null, '', '/auth' + window.location.search + window.location.hash);
+}
+
 interface AuthContextType {
   user: User | null;
   session: Session | null;
   loading: boolean;
-  signUp: (email: string, password: string, fullName?: string) => Promise<{ error: any }>;
   signIn: (email: string, password: string) => Promise<{ error: any }>;
   signOut: () => Promise<void>;
 }
@@ -58,25 +63,9 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
     return () => subscription.unsubscribe();
   }, []);
 
-  const signUp = async (email: string, password: string, fullName?: string) => {
-    const redirectUrl = `${window.location.origin}/`;
-    
-    const { error } = await supabase.auth.signUp({
-      email,
-      password,
-      options: {
-        emailRedirectTo: redirectUrl,
-        data: {
-          full_name: fullName
-        }
-      }
-    });
-    return { error };
-  };
-
   const signIn = async (email: string, password: string) => {
     const { error } = await supabase.auth.signInWithPassword({
-      email,
+      email: email.trim().toLowerCase(),
       password
     });
     return { error };
@@ -101,7 +90,6 @@ export const AuthProvider = ({ children }: { children: React.ReactNode }) => {
     user,
     session,
     loading,
-    signUp,
     signIn,
     signOut
   };

@@ -38,7 +38,9 @@ Deno.serve(async (req) => {
 
     const { data: userId } = await db.rpc("auth_user_id_by_email", { p_email: email });
     if (!userId) return json(EXPIRED, 400);
-    const { error } = await db.auth.admin.updateUserById(userId, { password: newPassword });
+    // The code reached their inbox, so the email is theirs: confirm it too. Otherwise someone who never
+    // opened the sign-up link would set a new password and still not be able to sign in.
+    const { error } = await db.auth.admin.updateUserById(userId, { password: newPassword, email_confirm: true });
     if (error) return json({ error: /password/i.test(error.message) ? error.message : "Couldn't change the password. Please try again." }, 400);
 
     return json({ success: true });
