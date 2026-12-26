@@ -21,6 +21,7 @@ import {
 } from "lucide-react";
 import Navbar from "@/components/Navbar";
 import { useMe } from "@/hooks/useMe";
+import { useMyLocations } from "@/hooks/useMyLocations";
 import { addMoney, deleteMoney, loadMoney, updateMoney, type MoneyRow, type MoneySource } from "@/lib/moneyData";
 
 // ─── Types ────────────────────────────────────────────────────────────────────
@@ -38,6 +39,7 @@ interface CashbookEntry {
   description: string
   id: string
   notes: string | null
+  location_id: string | null
   party_name: string | null
   payment_method: string
   reference_number: string | null
@@ -56,6 +58,7 @@ const toEntry = (r: MoneyRow): CashbookEntry => ({
   description: r.description || "",
   id: r.id,
   notes: r.notes,
+  location_id: r.location_id,
   party_name: r.party_name,
   payment_method: r.method,
   reference_number: r.reference_no,
@@ -113,6 +116,7 @@ function downloadCSV(filename: string, rows: string[][]) {
 const Cashbook = () => {
   const { user } = useAuth();
   const { isAdmin } = useMe();
+  const { open: openLocations } = useMyLocations();
   const [entries, setEntries, hasEntries] = useCachedState<CashbookEntry[]>("cashbook", []);
   const [filtered, setFiltered] = useState<CashbookEntry[]>([]);
   const [isLoading, setIsLoading] = useState(false);
@@ -139,6 +143,7 @@ const Cashbook = () => {
     party_name: "",
     transaction_date: today(),
     notes: "",
+    location_id: openLocations.length === 1 ? openLocations[0].id : "",
   };
   const [formData, setFormData] = useState(blankForm);
 
@@ -189,6 +194,8 @@ const Cashbook = () => {
     if (!formData.category) { toast({ title: "Error", description: "Please select a category.", variant: "destructive" }); return; }
     if (!formData.amount || formData.amount <= 0) { toast({ title: "Error", description: "Amount must be greater than zero.", variant: "destructive" }); return; }
 
+    if (openLocations.length && !formData.location_id && !editingEntry) { toast({ title: "Error", description: "Please choose a location.", variant: "destructive" }); return; }
+
     try {
       const payload = {
         date: formData.transaction_date,
@@ -200,6 +207,7 @@ const Cashbook = () => {
         reference_no: formData.reference_number,
         party_name: formData.party_name,
         notes: formData.notes,
+        location_id: formData.location_id || null,
       };
 
       if (editingEntry) {
@@ -237,6 +245,7 @@ const Cashbook = () => {
       party_name: entry.party_name || "",
       transaction_date: entry.transaction_date,
       notes: entry.notes || "",
+      location_id: entry.location_id || "",
     });
     setEditingEntry(entry);
     setShowDialog(true);
@@ -540,6 +549,16 @@ const Cashbook = () => {
                   <Label>Amount (₹) *</Label>
                   <Input type="number" step="0.01" min={0} value={formData.amount || ""} onChange={(e) => setFormData((p) => ({ ...p, amount: parseFloat(e.target.value) || 0 }))} placeholder="0.00" />
                 </div>
+                {/* Location */}
+                {openLocations.length > 0 && (
+                  <div className="col-span-2">
+                    <Label>Location *</Label>
+                    <Select value={formData.location_id} onValueChange={(v) => setFormData((p) => ({ ...p, location_id: v }))}>
+                      <SelectTrigger aria-label="Location"><SelectValue placeholder="Select location" /></SelectTrigger>
+                      <SelectContent>{openLocations.map((l) => <SelectItem key={l.id} value={l.id}>{l.name}</SelectItem>)}</SelectContent>
+                    </Select>
+                  </div>
+                )}
                 {/* Category */}
                 <div>
                   <Label>Category *</Label>

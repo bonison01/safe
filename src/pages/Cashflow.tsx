@@ -1,14 +1,16 @@
 // 📁 safesight/src/pages/Cashflow.tsx
 // Cashflow: every rupee in and out (the money ledger, cash_transactions): invoice payments,
 // purchase payments, loans and typed-in entries. Cash vs GPay (UPI, bank, card… count as GPay).
+// By location: everyone picks from the locations they can access; owner and admins can see all together.
 import { useState, useEffect, useMemo } from "react";
 import { useNavigate } from "react-router-dom";
 import { useAuth } from "@/hooks/useAuth";
 import { useCachedState } from "@/hooks/useCachedState";
 import { usePermissions } from "@/hooks/usePermissions";
 import { useMe } from "@/hooks/useMe";
+import { useMyLocations } from "@/hooks/useMyLocations";
 import {
-  addLoanParty, addLoanTxn, addMoney, deleteMoney, loadLoanParties, loadMoney, methodOfMode, modeOfMethod, type MoneyRow,
+  addLoanParty, addLoanTxn, addMoney, deleteMoney, loadLoanParties, loadMoney, methodOfMode, modeOfMethod, setMoneyLocation, type MoneyRow,
 } from "@/lib/moneyData";
 import { Button } from "@/components/ui/button";
 import { Card, CardContent, CardDescription, CardHeader, CardTitle } from "@/components/ui/card";
@@ -19,7 +21,7 @@ import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@
 import { Dialog, DialogContent, DialogHeader, DialogTitle } from "@/components/ui/dialog";
 import { toast } from "@/hooks/use-toast";
 import {
-  ArrowLeft, Plus, Trash2, FileSpreadsheet, Building2, Lock,
+  ArrowLeft, MapPin, Plus, Trash2, FileSpreadsheet, Building2, Lock,
   ChevronLeft, ChevronRight, ArrowDownLeft, ArrowUpRight, HandCoins, User,
 } from "lucide-react";
 
@@ -38,6 +40,7 @@ interface CashflowEntry {
   category: string | null;
   payment_mode: Mode;
   amount: number;
+  location_id: string | null;
   created_by: string | null;
   created_by_user: string | null;
   created_at: string;
@@ -54,6 +57,7 @@ const toEntry = (r: MoneyRow): CashflowEntry => ({
   category: r.category,
   payment_mode: modeOfMethod(r.method),
   amount: r.amount,
+  location_id: r.location_id,
   created_by: r.created_by_name,
   created_by_user: r.created_by,
   created_at: r.created_at,
@@ -68,6 +72,9 @@ interface LoanPartyOption {
 
 
 const NEW_PARTY = "__new__";
+// Location filter / picker values that aren't a location
+const ALL = "__all__";
+const NO_LOCATION = "__none__";
 
 const EXPENSE_CATEGORIES = [
   "Rent", "Salary", "Electricity", "Transport", "Purchase / Stock",
@@ -101,6 +108,7 @@ const emptyForm = () => ({
   category: "",
   mode: "" as Mode | "",
   amount: "",
+  location: "",
 });
 
 const Cashflow = () => {
@@ -113,6 +121,8 @@ const Cashflow = () => {
   const canLoans = perms.has("loans");
   // Changing or deleting ledger rows is for the owner and admins only
   const { isAdmin: canDeleteRows } = useMe();
+  const { restricted, mine, open: openLocations, nameOf } = useMyLocations();
+  const [locationFilter, setLocationFilter] = useState(ALL);
 
 
   const [fromDate, setFromDate] = useState(getMonthStart());
@@ -154,6 +164,8 @@ const Cashflow = () => {
       let rows = (await loadMoney({ from: fromDate || null, to: toDate || null })).map(toEntry);
       // Limited users only see the expenses they added
       if (isLimited && user) rows = rows.filter((e) => e.entry_type === "expense" && e.created_by_user === user.id);
+      // Loans are company-wide in the database; here a limited person only sees their locations
+      if (restricted) rows = rows.filter((e) => (e.location_id ? mine.some((l) => l.id === e.location_id) : e.created_by_user === user?.id));
       setEntries(rows);
     } catch {
       toast({ title: "Error", description: "Failed to load cashflow.", variant: "destructive" });
@@ -163,12 +175,12 @@ const Cashflow = () => {
 
   useEffect(() => {
     if ((isAdmin || canAddExpense) && user) fetchEntries();
-  }, [isAdmin, canAddExpense, user, fromDate, toDate]);
+  }, [isAdmin, canAddExpense, user, fromDate, toDate, restricted, mine.length]);
 
-  useEffect(() => { setPage(1); }, [typeFilter, modeFilter, search, fromDate, toDate]);
+  useEffect(() => { setPage(1); }, [locationFilter, typeFilter, modeFilter, search, fromDate, toDate]);
 
   // ── Filters that run in the browser ──
-  const filtered = useMemo(() => {
+  const beforeLocation = useMemo(() => {
     const q = search.trim().toLowerCase();
     return entries.filter((e) => {
       if (typeFilter !== "All" && e.entry_type !== typeFilter) return false;
@@ -177,6 +189,44 @@ const Cashflow = () => {
       return true;
     });
   }, [entries, typeFilter, modeFilter, search]);
+  const filtered = useMemo(() => (locationFilter === ALL ? beforeLocation : beforeLocation.filter((e) => (e.location_id ?? NO_LOCATION) === locationFilter)), [beforeLocation, locationFilter]);
+
+  // ── Locations to choose from: open ones, closed ones that still have entries, and entries without one ──
+  const hasUnassigned = entries.some((e) => !e.location_id);
+  const locationOptions = [
+    ...mine.filter((l) => l.is_active || entries.some((e) => e.location_id === l.id)).map((l) => ({ id: l.id, name: l.name })),
+    ...(hasUnassigned ? [{ id: NO_LOCATION, name: "No location" }] : []),
+  ];
+  // Totals for each location side by side (the other filters still apply)
+  const byLocation = locationOptions.map((l) => {
+    const rows = beforeLocation.filter((e) => (e.location_id ?? NO_LOCATION) === l.id);
+    const sum = (t: EntryType) => rows.filter((e) => e.entry_type === t).reduce((s, e) => s + e.amount, 0);
+    return { ...l, count: rows.length, income: sum("income"), expense: sum("expense") };
+  });
+  // The chosen location can disappear, e.g. after its last entry is moved
+  const locationMissing = locationFilter !== ALL && !locationOptions.some((l) => l.id === locationFilter);
+  useEffect(() => { if (locationMissing && !fetching) setLocationFilter(ALL); }, [locationMissing, fetching]);
+
+  const changeLocation = async (entry: CashflowEntry, id: string) => {
+    const next = id === NO_LOCATION ? null : id;
+    try {
+      await setMoneyLocation(entry.id, next);
+      setEntries((prev) => prev.map((e) => (e.id === entry.id ? { ...e, location_id: next } : e)));
+      toast({ title: "Location changed" });
+    } catch (err: any) {
+      toast({ title: "Couldn't change the location", description: err?.message || "Please try again.", variant: "destructive" });
+    }
+  };
+  /** Name of the location; owner and admins can change it */
+  const locationCell = (e: CashflowEntry) => canDeleteRows ? (
+    <Select value={e.location_id ?? NO_LOCATION} onValueChange={(v) => void changeLocation(e, v)}>
+      <SelectTrigger aria-label={`Location of ${e.description}`} className={`h-9 w-auto min-w-[110px] max-w-[170px] gap-1 border-transparent bg-transparent px-2 text-sm hover:border-gray-200 ${e.location_id ? "" : "text-amber-700"}`}><SelectValue /></SelectTrigger>
+      <SelectContent>
+        {mine.filter((l) => l.is_active || l.id === e.location_id).map((l) => <SelectItem key={l.id} value={l.id}>{l.name}</SelectItem>)}
+        <SelectItem value={NO_LOCATION}>No location</SelectItem>
+      </SelectContent>
+    </Select>
+  ) : <span className="text-sm text-gray-700">{nameOf(e.location_id) ?? "No location"}</span>;
 
   // ── Totals follow the active filters ──
   const totals = useMemo(() => {
@@ -224,7 +274,9 @@ const Cashflow = () => {
 
   const openAdd = (kind: EntryType) => {
     setEntryKind(kind);
-    setForm(emptyForm());
+    // Start with the location on screen, or the only one there is; otherwise they choose
+    const start = openLocations.find((l) => l.id === locationFilter) ?? (openLocations.length === 1 ? openLocations[0] : null);
+    setForm({ ...emptyForm(), location: start?.id ?? "" });
     setIsLoan(false);
     setPartyId("");
     setNewPartyName("");
@@ -261,7 +313,7 @@ const Cashflow = () => {
       }
       await addLoanTxn({
         partyId: pid, partyName: name, direction: entryKind === "income" ? "taken" : "given",
-        date: form.date, amount, mode: form.mode as Mode, note: form.description,
+        date: form.date, amount, mode: form.mode as Mode, note: form.description, locationId: form.location || null,
       });
     } catch (err: any) {
       toast({ title: "Couldn't save loan entry", description: err?.message || "Please try again.", variant: "destructive" });
@@ -289,6 +341,10 @@ const Cashflow = () => {
       toast({ title: "Payment mode required", description: "Choose Cash or GPay.", variant: "destructive" });
       return;
     }
+    if (openLocations.length && !form.location) {
+      toast({ title: "Location required", description: "Choose which location this money is for.", variant: "destructive" });
+      return;
+    }
     setSaving(true);
 
     if (isLoan) {
@@ -306,6 +362,7 @@ const Cashflow = () => {
         method: methodOfMode(form.mode as Mode),
         category: form.category || null,
         description: form.description,
+        location_id: form.location || null,
       });
       toast({ title: entryKind === "income" ? "Money in added" : "Expense added", description: `${inr(amount)} recorded.` });
       closeAdd();
@@ -339,13 +396,13 @@ const Cashflow = () => {
       return /[",\n]/.test(s) ? `"${s.replace(/"/g, '""')}"` : s;
     };
     const headers = [
-      "Date", "Type", "Description", "Category", "Invoice #", "Payment Mode", "Amount",
+      "Date", "Type", "Description", "Category", "Invoice #", "Location", "Payment Mode", "Amount",
       "Source", "Created By",
       ...(showBalance ? ["Balance"] : []),
     ];
     const rows = filtered.map((e) => [
       e.entry_date, e.entry_type === "income" ? "Income" : "Expense", e.description, e.category ?? "",
-      e.invoice_number ?? "", e.payment_mode,
+      e.invoice_number ?? "", nameOf(e.location_id) ?? "", e.payment_mode,
       (e.entry_type === "expense" ? -e.amount : e.amount).toFixed(2),
       e.source === "invoice" ? "Invoice" : e.source === "purchase" ? "Purchase" : e.source === "loan" ? "Loan" : "Manual", e.created_by ?? "",
       ...(showBalance ? [(balanceById.get(e.id) ?? 0).toFixed(2)] : []),
@@ -355,7 +412,8 @@ const Cashflow = () => {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `cashflow_${fromDate || "start"}_to_${toDate || "end"}.csv`;
+    const place = locationFilter === ALL ? "" : `${(locationOptions.find((l) => l.id === locationFilter)?.name ?? "").replace(/[^\p{L}\p{N}]+/gu, "_")}_`;
+    a.download = `cashflow_${place}${fromDate || "start"}_to_${toDate || "end"}.csv`;
     document.body.appendChild(a); a.click(); document.body.removeChild(a);
     URL.revokeObjectURL(url);
     toast({ title: "Exported", description: `${filtered.length} entries exported to CSV.` });
@@ -363,7 +421,7 @@ const Cashflow = () => {
 
   const resetFilters = () => {
     setFromDate(getMonthStart()); setToDate(getToday());
-    setTypeFilter("All"); setModeFilter("All"); setSearch("");
+    setTypeFilter("All"); setModeFilter("All"); setSearch(""); setLocationFilter(ALL);
   };
 
   // ── Guards ──
@@ -404,7 +462,7 @@ const Cashflow = () => {
     },
   ];
 
-  const tableColSpan = showBalance ? 9 : 8;
+  const tableColSpan = showBalance ? 10 : 9;
 
   return (
     <div className="min-h-screen bg-gradient-to-br from-green-50 via-white to-purple-50">
@@ -471,6 +529,28 @@ const Cashflow = () => {
           </div>
         )}
 
+        {/* ── Every location side by side; tap one to see only its entries ── */}
+        {!isLimited && locationOptions.length > 1 && (
+          <div className="mb-5 overflow-x-auto rounded-xl border bg-white shadow-sm">
+            <table className="w-full text-xs sm:text-sm [&_td]:sm:px-4 [&_th]:sm:px-4">
+              <thead><tr className="border-b text-left text-xs text-gray-500">
+                <th className="px-2.5 py-2.5 font-medium">Location</th><th className="px-1.5 py-2.5 text-right font-medium">Money in</th><th className="px-1.5 py-2.5 text-right font-medium">Expenses</th><th className="px-2.5 py-2.5 text-right font-medium">Net</th>
+              </tr></thead>
+              <tbody>
+                {byLocation.map((l) => (
+                  <tr key={l.id} className={`border-b last:border-0 ${locationFilter === l.id ? "bg-green-50" : ""}`}>
+                    <td className="px-0.5 py-1"><button type="button" aria-pressed={locationFilter === l.id} onClick={() => setLocationFilter(locationFilter === l.id ? ALL : l.id)}
+                      className="min-h-[40px] rounded-md px-2 text-left font-medium text-gray-900 hover:underline">{l.name} <span className="font-normal text-gray-500">({l.count})</span></button></td>
+                    <td className="px-1.5 py-1 text-right whitespace-nowrap tabular-nums text-green-700">{inr(l.income)}</td>
+                    <td className="px-1.5 py-1 text-right whitespace-nowrap tabular-nums text-red-600">{inr(l.expense)}</td>
+                    <td className="px-2.5 py-1 text-right font-semibold whitespace-nowrap tabular-nums text-gray-900">{signedInr(Math.round((l.income - l.expense) * 100) / 100)}</td>
+                  </tr>
+                ))}
+              </tbody>
+            </table>
+          </div>
+        )}
+
         {/* ── Filters ── */}
         <div className="mb-5 grid grid-cols-2 gap-3 rounded-xl border bg-white p-3 shadow-sm sm:flex sm:flex-wrap sm:items-end sm:gap-4 sm:p-4">
           <div className="col-span-2 flex flex-col sm:col-span-1">
@@ -483,6 +563,18 @@ const Cashflow = () => {
               onChange={(e) => setSearch(e.target.value)}
             />
           </div>
+          {locationOptions.length > 1 && (
+            <div className="col-span-2 sm:col-span-1">
+              <label className="mb-1 block text-xs text-gray-500">Location</label>
+              <Select value={locationMissing ? ALL : locationFilter} onValueChange={setLocationFilter}>
+                <SelectTrigger aria-label="Location" className="h-10 w-full sm:w-[170px]"><SelectValue /></SelectTrigger>
+                <SelectContent>
+                  <SelectItem value={ALL}>{restricted ? "All my locations" : "All locations"}</SelectItem>
+                  {locationOptions.map((l) => <SelectItem key={l.id} value={l.id}>{l.name}</SelectItem>)}
+                </SelectContent>
+              </Select>
+            </div>
+          )}
           <div>
             <label className="mb-1 block text-xs text-gray-500">Type</label>
             <Select value={typeFilter} onValueChange={(v) => setTypeFilter(v as any)}>
@@ -578,7 +670,7 @@ const Cashflow = () => {
                           </div>
                         </div>
                         <div className="mt-2 flex flex-wrap items-center gap-1.5">
-                          <span className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs ${
+                          <span className={`inline-flex whitespace-nowrap items-center gap-1 rounded-full border px-2 py-0.5 text-xs ${
                             isIncome ? "border-green-200 bg-green-50 text-green-700" : "border-red-200 bg-red-50 text-red-700"
                           }`}>
                             {isIncome ? <ArrowDownLeft className="h-3 w-3" /> : <ArrowUpRight className="h-3 w-3" />}
@@ -589,6 +681,7 @@ const Cashflow = () => {
                               ? "border-emerald-200 bg-emerald-50 text-emerald-700"
                               : "border-blue-200 bg-blue-50 text-blue-700"
                           }`}>{e.payment_mode}</span>
+                          <span className="inline-flex items-center text-xs text-gray-600"><MapPin className="h-3 w-3" />{locationCell(e)}</span>
                           {e.created_by && (
                             <span className="rounded-full border border-blue-200 bg-blue-50 px-2 py-0.5 text-xs text-blue-700">
                               {e.created_by}
@@ -630,6 +723,7 @@ const Cashflow = () => {
                     <TableHead>Type</TableHead>
                     <TableHead>Description</TableHead>
                     <TableHead>Category</TableHead>
+                    <TableHead>Location</TableHead>
                     <TableHead>Payment mode</TableHead>
                     <TableHead className="text-right">Amount</TableHead>
                     <TableHead>Added by</TableHead>
@@ -656,7 +750,7 @@ const Cashflow = () => {
                         <TableRow key={e.id} className="transition hover:bg-gray-50">
                           <TableCell className="whitespace-nowrap">{e.entry_date}</TableCell>
                           <TableCell>
-                            <span className={`inline-flex items-center gap-1 rounded-full border px-2 py-0.5 text-xs ${
+                            <span className={`inline-flex whitespace-nowrap items-center gap-1 rounded-full border px-2 py-0.5 text-xs ${
                               isIncome ? "border-green-200 bg-green-50 text-green-700" : "border-red-200 bg-red-50 text-red-700"
                             }`}>
                               {isIncome ? <ArrowDownLeft className="h-3 w-3" /> : <ArrowUpRight className="h-3 w-3" />}
@@ -679,6 +773,7 @@ const Cashflow = () => {
                             )}
                           </TableCell>
                           <TableCell className="text-sm text-gray-500">{e.category || "—"}</TableCell>
+                          <TableCell>{locationCell(e)}</TableCell>
                           <TableCell>
                             <span className={`whitespace-nowrap rounded-full border px-2 py-0.5 text-xs ${
                               e.payment_mode === "Cash"
@@ -855,6 +950,15 @@ const Cashflow = () => {
                   />
                 </div>
               </div>
+              {openLocations.length > 0 && (
+                <div>
+                  <Label className="mb-1 block text-xs text-gray-500">Location <span className="text-red-500">*</span></Label>
+                  <Select value={form.location} onValueChange={(v) => setForm((f) => ({ ...f, location: v }))}>
+                    <SelectTrigger aria-label="Location of this entry" className="h-11"><SelectValue placeholder="Select location" /></SelectTrigger>
+                    <SelectContent>{openLocations.map((l) => <SelectItem key={l.id} value={l.id}>{l.name}</SelectItem>)}</SelectContent>
+                  </Select>
+                </div>
+              )}
               <div>
                 <Label className="mb-1 block text-xs text-gray-500">
                   {isLoan ? "Note" : "Description"} {!isLoan && <span className="text-red-500">*</span>}

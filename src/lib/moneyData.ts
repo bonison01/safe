@@ -5,6 +5,7 @@
 //   source 'purchase' → money paid for a purchase bill (Purchases page)
 //   source 'loan'     → money lent / borrowed with a loan party (Loans page)
 // Cashbook, Cashflow and Loans all read this table, so a payment entered once shows everywhere.
+// Each row has a location. People limited to some locations only get those rows (50_cashflow_locations.sql).
 // Changing or deleting a row is for the owner and admins only (the database enforces this).
 import { supabase } from "@/integrations/supabase/client";
 
@@ -26,6 +27,7 @@ export interface MoneyRow {
   invoice_id: string | null;
   purchase_id: string | null;
   loan_party_id: string | null;
+  location_id: string | null;
   created_by: string | null;
   /** Name (or email) of who added it */
   created_by_name: string | null;
@@ -61,6 +63,7 @@ const toRow = (r: any): MoneyRow => ({
   invoice_id: r.invoice_id,
   purchase_id: r.purchase_id,
   loan_party_id: r.loan_party_id,
+  location_id: r.location_id ?? null,
   created_by: r.created_by,
   created_by_name: r.app_users?.full_name || r.app_users?.email || null,
   created_at: r.created_at,
@@ -89,6 +92,8 @@ export interface MoneyInput {
   party_name?: string | null;
   reference_no?: string | null;
   notes?: string | null;
+  /** Left out = not changed */
+  location_id?: string | null;
 }
 
 const clean = (m: MoneyInput) => ({
@@ -101,6 +106,7 @@ const clean = (m: MoneyInput) => ({
   party_name: m.party_name?.trim() || null,
   reference_no: m.reference_no?.trim() || null,
   notes: m.notes?.trim() || null,
+  ...(m.location_id !== undefined ? { location_id: m.location_id } : {}),
 });
 
 /** A typed-in entry (Cashbook / Cashflow) */
@@ -112,6 +118,13 @@ export async function addMoney(m: MoneyInput): Promise<void> {
 /** Owner/admin: change a typed-in entry */
 export async function updateMoney(id: string, m: MoneyInput): Promise<void> {
   const { data, error } = await supabase.from("cash_transactions").update(clean(m)).eq("id", id).select("id");
+  if (error) throw error;
+  if (!data?.length) throw new Error("Only the owner or an admin can change entries.");
+}
+
+/** Owner/admin: put an entry under another location */
+export async function setMoneyLocation(id: string, locationId: string | null): Promise<void> {
+  const { data, error } = await supabase.from("cash_transactions").update({ location_id: locationId }).eq("id", id).select("id");
   if (error) throw error;
   if (!data?.length) throw new Error("Only the owner or an admin can change entries.");
 }
@@ -201,7 +214,7 @@ export async function loadLoanTxns(partyId: string): Promise<LoanTxn[]> {
 }
 
 /** Money taken from (in) or given to (out) a loan party. It shows in Cashflow too. */
-export async function addLoanTxn(t: { partyId: string; partyName: string; direction: "taken" | "given"; date: string; amount: number; mode: "Cash" | "GPay"; note?: string | null }) {
+export async function addLoanTxn(t: { partyId: string; partyName: string; direction: "taken" | "given"; date: string; amount: number; mode: "Cash" | "GPay"; note?: string | null; locationId?: string | null }) {
   const { error } = await supabase.from("cash_transactions").insert({
     txn_date: t.date,
     direction: t.direction === "taken" ? "in" : "out",
@@ -212,6 +225,7 @@ export async function addLoanTxn(t: { partyId: string; partyName: string; direct
     category: "Loan",
     description: `${t.direction === "taken" ? "Loan taken from" : "Loan given to"} ${t.partyName}`,
     party_name: t.partyName,
+    location_id: t.locationId || null,
     notes: t.note?.trim() || null,
   });
   if (error) throw error;
